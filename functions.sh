@@ -849,29 +849,29 @@ import sys
 
 susfs_on = sys.argv[1].lower() == "true"
 
-def func_body(path, sig_re):
+def func_body(path, fname):
     src = open(path, "r", encoding="utf-8").read()
-    m = re.search(sig_re + r'\n\{(.*?)^\}\n', src, re.M | re.S)
+    m = re.search(r'\b' + re.escape(fname) + r'\([^;{]*?\)\n\{(.*?)^\}\n', src, re.M | re.S)
     if not m:
-        raise SystemExit(f"FATAL: function matching {sig_re} not found in {path}")
+        raise SystemExit(f"FATAL: function {fname}() not found in {path}")
     return m.group(1)
 
 assert "config NOMOUNT" in open("fs/Kconfig").read(), "config NOMOUNT missing from fs/Kconfig"
 assert "obj-$(CONFIG_NOMOUNT) += nomount.o" in open("fs/Makefile").read(), "nomount.o missing from fs/Makefile"
 
-show_body = func_body("fs/proc/task_mmu.c", r'show_map_vma\([^)]*\)')
+show_body = func_body("fs/proc/task_mmu.c", "show_map_vma")
 assert "vfs_map_meta_override(" in show_body, "vfs_map_meta_override missing from show_map_vma()"
 if susfs_on:
     assert "susfs_sus_kstat_spoof_show_map_vma(" in show_body, "susfs_sus_kstat_spoof_show_map_vma missing from show_map_vma()"
 
-xattr_body = func_body("fs/xattr.c", r'vfs_getxattr\(.*?\)')
+xattr_body = func_body("fs/xattr.c", "vfs_getxattr")
 assert "nm_inode_hidden_from_caller(" in xattr_body, "nm_inode_hidden_from_caller missing from vfs_getxattr()"
 
 ioctl_src = open("fs/ioctl.c").read()
 assert "nm_fioqsize_bytes(" in ioctl_src and "nm_fionread_isize(" in ioctl_src, "ioctl hooks missing"
 assert "nm_lock_eof(" in open("fs/locks.c").read(), "nm_lock_eof missing from fs/locks.c"
 
-open_body = func_body("fs/namei.c", r'do_open\(.*?\)')
+open_body = func_body("fs/namei.c", "do_open")
 assert "nm_open_gate(" in open_body, "nm_open_gate missing from do_open()"
 print("[+] All Prism & SUSFS hook assertions passed!")
 PYEOF
