@@ -11,6 +11,7 @@ declare -A ANDROID_RELEASE_FOR_KVER=(
 declare -A GKI_BRANCH=(
   ["5.10"]="android12-5.10"
   ["5.15"]="android13-5.15"
+  ["6.1"]="android14-6.1"
   ["6.6"]="android15-6.6"
   ["6.12"]="android16-6.12"
 )
@@ -18,7 +19,8 @@ declare -A GKI_BRANCH=(
 declare -A GKI_AOSP_BRANCH=(
   ["5.10"]="android12-5.10-lts"
   ["5.15"]="android13-5.15-lts"
-  ["6.6"]="android15-6.6-lts"
+  ["6.1"]="android14-6.1"
+  ["6.6"]="android15-6.6"
   ["6.12"]="android16-6.12-lts"
 )
 
@@ -30,11 +32,7 @@ declare -A GKI_SUSFS_BRANCH=(
   ["6.12"]="gki-android16-6.12"
 )
 
-declare -A GKI_SUSFS_COMMIT=(
-#  ["6.1"]="153f88df3be2501d2d33364f8fe05247aecb3cef"
-#  ["6.6"]="3f0b811b2e105afd8dc858cd71389090e01f404b"
-#  ["6.12"]="fb58aef70a9c2aca8f0f85fba14017af94c4e789"
-)
+declare -A GKI_SUSFS_COMMIT=()
 
 android_release_for_version() {
   echo "${ANDROID_RELEASE_FOR_KVER[$1]:-unknown}"
@@ -127,14 +125,100 @@ install_ksu() {
   curl -LSs "$URL" | bash -s "$REF"
 }
 
-ksu_included() {
-  [ "$KSU" == "yes" ]
-  return $?
-}
-
 susfs_included() {
   [ "$KSU_SUSFS" == "true" ]
   return $?
+}
+
+resolve_stock_identity() {
+  local line="${STOCK_VERSION:-}"
+  local release=""
+
+  STOCK_LOCALVERSION=""
+  STOCK_SUBLEVEL=""
+  STOCK_BUILD_USER=""
+  STOCK_BUILD_HOST=""
+  STOCK_BUILD_TIMESTAMP=""
+  STOCK_COMPILER=""
+
+  line="${line#"${line%%[![:space:]]*}"}"
+  line="${line%"${line##*[![:space:]]}"}"
+  line="${line#Linux version }"
+
+  if [[ "$line" == *" "* ]]; then
+    local re='^([^ ]+) \(([A-Za-z0-9._-]+)@([A-Za-z0-9._-]+)\) \((.+)\) #[0-9]+ SMP (PREEMPT[A-Z_]* )?(.+)$'
+    if [[ ! "$line" =~ $re ]]; then
+      error "STOCK_VERSION is not a kernel version line"
+      return 1
+    fi
+    release="${BASH_REMATCH[1]}"
+    STOCK_BUILD_USER="${BASH_REMATCH[2]}"
+    STOCK_BUILD_HOST="${BASH_REMATCH[3]}"
+    STOCK_COMPILER="${BASH_REMATCH[4]}"
+    STOCK_BUILD_TIMESTAMP="${BASH_REMATCH[6]}"
+
+    if [[ ! "$STOCK_COMPILER" =~ ^[A-Za-z0-9\ .,:/+\(\)_-]+$ ]] || [[ ! "$STOCK_BUILD_TIMESTAMP" =~ ^[A-Za-z0-9\ :+-]+$ ]]; then
+      error "STOCK_VERSION has unexpected characters in its compiler or build date"
+      return 1
+    fi
+  else
+    release="$line"
+  fi
+
+  if [[ "$release" =~ ^([0-9]+\.[0-9]+)\.([0-9]+)(-[A-Za-z0-9._+-]+)$ ]]; then
+    if [ "${BASH_REMATCH[1]}" != "${LINUX_VERSION%.*}" ]; then
+      error "STOCK_VERSION is a ${BASH_REMATCH[1]} kernel, but this build is ${LINUX_VERSION%.*}"
+      return 1
+    fi
+    STOCK_SUBLEVEL="${BASH_REMATCH[2]}"
+    STOCK_LOCALVERSION="${BASH_REMATCH[3]}"
+  elif [[ "$release" =~ ^-[A-Za-z0-9._+-]+$ ]]; then
+    STOCK_LOCALVERSION="$release"
+  elif [ -n "$release" ]; then
+    error "STOCK_VERSION release '$release' must look like 6.6.143-android15-8-g...-4k"
+    return 1
+  else
+    local branch="" kmi_gen="" f
+    for f in build.config.constants build.config.common; do
+      [ -f "$f" ] || continue
+      [ -n "$branch" ] || branch=$(sed -n 's/^BRANCH=//p' "$f" | head -n1)
+      [ -n "$kmi_gen" ] || kmi_gen=$(sed -n 's/^KMI_GENERATION=//p' "$f" | head -n1)
+    done
+    [ -n "$branch" ] || branch="${GKI_BRANCH[$KERNEL_VERSION]:-}"
+
+    local android_release sha
+    android_release=$(echo "$branch" | sed -n 's/^\(android[0-9]\{2,\}\)-.*/\1/p')
+    sha=$(git rev-parse --short=12 HEAD 2>/dev/null)
+
+    if [ -z "$android_release" ] || [[ ! "$kmi_gen" =~ ^[0-9]+$ ]] || [ -z "$sha" ]; then
+      error "Could not derive a stock release (BRANCH='$branch' KMI_GENERATION='$kmi_gen' sha='$sha')"
+      return 1
+    fi
+
+    local defconfig_suffix
+    defconfig_suffix=$(sed -n 's/^CONFIG_LOCALVERSION="\(.*\)"$/\1/p' "$DEFCONFIG_FILE" | tail -n1)
+    STOCK_LOCALVERSION="-${android_release}-${kmi_gen}-g${sha}${defconfig_suffix}"
+  fi
+
+  if [ -z "$STOCK_BUILD_USER" ]; then
+    if kernel_version_ge "$KERNEL_VERSION" "6.6"; then
+      STOCK_BUILD_USER="kleaf"
+    else
+      STOCK_BUILD_USER="build-user"
+    fi
+    STOCK_BUILD_HOST="build-host"
+  fi
+}
+
+find_autofdo_profile() {
+  local p
+  for p in gki/aarch64/afdo/kernel.afdo android/gki/aarch64/afdo/kernel.afdo; do
+    if [ -f "$KSRC/$p" ]; then
+      echo "$KSRC/$p"
+      return 0
+    fi
+  done
+  return 1
 }
 
 simplify_gh_url() {
@@ -146,21 +230,26 @@ config() {
   $KSRC/scripts/config --file $DEFCONFIG_FILE $@
 }
 
-log() {
-  echo -e "[*] $*"
-}
+log() { echo -e "[*] $*"; }
 info() { log "$@"; }
+success() { echo -e "[+] $*"; }
+warning() { echo -e "[!] $*"; }
+error() { echo -e "[-] $*"; }
 
-success() {
-  echo -e "[+] $*"
-}
-
-warning() {
-  echo -e "[!] $*"
-}
-
-error() {
-  echo -e "[-] $*"
+assert_no_rejects() {
+  local stage="${1:-patch}"
+  local rejs
+  rejs=$(find . -name "*.rej" -type f 2>/dev/null || true)
+  if [ -n "$rejs" ]; then
+    error "Rejected hunks detected after $stage:"
+    echo "$rejs"
+    for r in $rejs; do
+      echo "=== $r ==="
+      cat "$r" || true
+    done
+    return 1
+  fi
+  return 0
 }
 
 retry() {
@@ -172,7 +261,6 @@ retry() {
         if "$@"; then
             return 0
         fi
-
         error "Command failed (attempt $attempt/$max_attempts): $*"
         log "Retrying in ${delay}s..."
         sleep $delay
@@ -189,7 +277,6 @@ wget() { retry command wget "$@"; }
 
 bash() {
     case "$*" in
-
         *curl*|*wget*|*git*clone*|*git*fetch*|*git*pull*|*git*push*|*git*ls-remote*|*git*submodule*)
             retry command bash "$@"
             ;;
@@ -202,7 +289,6 @@ bash() {
 git() {
     local cmd="$1"
     shift
-
     case "$cmd" in
         clone|fetch|pull|push|ls-remote|submodule)
             retry command git "$cmd" "$@"
@@ -275,19 +361,38 @@ apply_kernel_patches() {
     local patches=()
     while IFS= read -r -d '' patch; do
         patches+=("$patch")
-    done < <(find "$patch_dir" -type f \( -name "*.patch" -o -name "*.diff" \) -print0 | sort -z -V)
+    done < <(find "$patch_dir" -maxdepth 1 -type f \( -name "*.patch" -o -name "*.diff" \) -print0 | sort -z -V)
 
     [[ ${#patches[@]} -eq 0 ]] && { warning "No patches found in $patch_dir"; return 0; }
 
     info "Found ${#patches[@]} patches in $patch_dir"
 
+    local ver_dir="$patch_dir/${KERNEL_VERSION:-none}"
+    local skipped=0
+
     for patch in "${patches[@]}"; do
+        local name base
+        name=$(basename "$patch")
+        base="${name%.*}"
+
+        if [[ -f "$ver_dir/$base.skip" ]]; then
+            info "Skipping $name on $KERNEL_VERSION: $(head -n1 "$ver_dir/$base.skip")"
+            skipped=$((skipped + 1))
+            continue
+        fi
+
+        if [[ -f "$ver_dir/$name" ]]; then
+            info "Using $KERNEL_VERSION variant of $name"
+            patch="$ver_dir/$name"
+        fi
+
         if ! apply_patch_file "$patch"; then
             ((failed++))
         fi
     done
 
-    [[ $failed -eq 0 ]] && success "All patches applied successfully" || warning "Applied $((${#patches[@]} - failed))/${#patches[@]} patches, $failed failed"
+    local total=$((${#patches[@]} - skipped))
+    [[ $failed -eq 0 ]] && success "All patches applied successfully ($total applied, $skipped skipped)" || warning "Applied $((total - failed))/$total patches, $failed failed"
     return $failed
 }
 
@@ -313,13 +418,9 @@ import re
 import sys
 
 path = sys.argv[1]
-
 with open(path, "r") as f:
     content = f.read()
 
-# Match the specific pr_warn(...) + return 0; pair from check_version()'s
-# bad_version label. This string is unique to that function on both 5.10
-# (kernel/module.c) and 6.1+ (kernel/module/version.c).
 pattern = re.compile(
     r'(pr_warn\("%s: disagrees about version of symbol %s\\n",\s*'
     r'\n?\s*info->name, symname\);\s*\n\s*)return 0;'
@@ -333,7 +434,6 @@ def repl(m):
     return prefix + "return 1;"
 
 new_content, n = pattern.subn(repl, content, count=1)
-
 if n == 0:
     print("PATCH_PATTERN_NOT_FOUND", file=sys.stderr)
     sys.exit(1)
@@ -345,7 +445,55 @@ PYEOF
     if [[ $? -eq 0 ]]; then
         success "Force load module patch applied to $file"
     else
-        warning "Force load module patch pattern not found in $file (source may differ from expected) - skipping"
+        warning "Force load module patch pattern not found in $file - skipping"
+        return 1
+    fi
+}
+
+apply_s2idle_wake_gate() {
+    local file="drivers/base/power/wakeup.c"
+
+    if [[ ! -f "$file" ]]; then
+        warning "$file not found - skipping s2idle wake gate"
+        return 0
+    fi
+
+    python3 - "$file" <<'PYEOF'
+import re
+import sys
+
+path = sys.argv[1]
+src = open(path).read()
+
+m = re.search(r'^void pm_system_wakeup\(void\)\n\{\n(.*?)^\}\n', src, re.M | re.S)
+if not m:
+    print("FUNC_NOT_FOUND", file=sys.stderr)
+    sys.exit(1)
+
+body = m.group(1)
+if "atomic_inc_return_relaxed(&pm_abort_suspend)" in body:
+    sys.exit(2)
+
+inc = "\tatomic_inc(&pm_abort_suspend);\n"
+wake = "\ts2idle_wake();\n"
+if body.count(inc) != 1 or body.count(wake) != 1 or body.index(inc) > body.index(wake):
+    sys.stderr.write("UNEXPECTED_BODY\n" + m.group(0))
+    sys.exit(1)
+
+new_body = ("\tunsigned int abort_count;\n\n"
+            + body.replace(inc, "\tabort_count = atomic_inc_return_relaxed(&pm_abort_suspend);\n")
+                  .replace(wake, "\tif (abort_count == 1)\n\t\ts2idle_wake();\n"))
+src = src[:m.start(1)] + new_body + src[m.end(1):]
+open(path, "w").write(src)
+PYEOF
+
+    local rc=$?
+    if [[ $rc -eq 2 ]]; then
+        success "s2idle wake gate already present in $file"
+    elif [[ $rc -eq 0 ]]; then
+        success "s2idle wake gate applied to $file"
+    else
+        warning "s2idle wake gate not applied in $file"
         return 1
     fi
 }
@@ -370,6 +518,63 @@ apply_extract_cert_key_pass_patch() {
     sed -i '/ERR(!ENGINE_ctrl_cmd_string(e, "PIN", key_pass, 0), "Set PKCS#11 PIN");/a #endif' "$file"
 
     success "extract-cert key_pass patch applied via sed"
+}
+
+keep_gki_ll_max_header() {
+    local file="include/linux/netdevice.h"
+    local mesh_check='^# if defined(CONFIG_MAC80211_MESH)$'
+
+    if grep -q "GKI's LL_MAX_HEADER" "$file"; then
+        success "LL_MAX_HEADER already kept at GKI's value"
+        return 0
+    fi
+
+    if ! grep -q "$mesh_check" "$file"; then
+        warning "MAC80211_MESH check for LL_MAX_HEADER not found in $file - skipping"
+        return 0
+    fi
+
+    sed -i "s|$mesh_check|# if 0 /* Keep GKI's LL_MAX_HEADER even with CONFIG_MAC80211_MESH */|" "$file"
+    success "LL_MAX_HEADER kept at GKI's value with mesh enabled"
+}
+
+hide_counted_by_from_genksyms() {
+    local file="include/linux/compiler_types.h"
+
+    if grep -q "__counted_by hidden from genksyms" "$file" 2>/dev/null; then
+        success "__counted_by already hidden from genksyms"
+        return 0
+    fi
+
+    if ! grep -A1 '^#ifdef CONFIG_CC_HAS_COUNTED_BY$' "$file" 2>/dev/null | grep -q '^# define __counted_by(member)'; then
+        info "No CONFIG_CC_HAS_COUNTED_BY __counted_by in $file - nothing to hide"
+        return 0
+    fi
+
+    sed -i '/^#ifdef CONFIG_CC_HAS_COUNTED_BY$/{N;s|^#ifdef CONFIG_CC_HAS_COUNTED_BY\n\(# define __counted_by(member)\)|#if defined(CONFIG_CC_HAS_COUNTED_BY) \&\& !defined(__GENKSYMS__) /* __counted_by hidden from genksyms, GKI CRCs */\n\1|}' "$file"
+    if grep -q "__counted_by hidden from genksyms" "$file"; then
+        success "__counted_by hidden from genksyms (GKI's KMI CRCs)"
+    else
+        warning "Could not hide __counted_by from genksyms in $file"
+    fi
+}
+
+default_init_on_free_on() {
+    local decl='^static bool _init_on_free_enabled_early __read_mostly$'
+    local file
+
+    for file in mm/mm_init.c mm/page_alloc.c; do
+        [[ -f "$file" ]] && grep -q "$decl" "$file" || continue
+        if ! grep -q "init_on_free on by default" "$file"; then
+            sed -i "/$decl/{n;s|= IS_ENABLED(CONFIG_INIT_ON_FREE_DEFAULT_ON);|= true; /* init_on_free on by default, GKI's KMI */|}" "$file"
+        fi
+        if grep -q "init_on_free on by default" "$file"; then
+            success "init_on_free on by default ($file)"
+            return 0
+        fi
+    done
+
+    warning "init_on_free default not found - init_on_free stays off by default"
 }
 
 fix_task_mmu_corruption() {
@@ -399,9 +604,7 @@ fix_namespace_susfs_mount() {
     fi
 
     sed -i '/#include <linux\/mnt_idmapping.h>/a #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n#include <linux/susfs_def.h>\n#endif' "$file"
-
     sed -i '/#include "internal.h"/a \\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\nextern bool susfs_is_current_ksu_domain(void);\nextern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n\n#define CL_COPY_MNT_NS BIT(25)\n\n#endif' "$file"
-
     success "namespace.c SuSFS mount definitions added via sed"
 }
 
@@ -410,6 +613,8 @@ cleanup_abi_gki_protected_exports() {
 
     for path in "android" "."; do
         if [[ -d "$path" ]] && compgen -G "$path/*protected_exports*" > /dev/null; then
+            mkdir -p "$KMI_REF_DIR"
+            cp "$path"/*protected_exports* "$KMI_REF_DIR/"
             rm -rf "$path"/*protected_exports*
             files_found=1
         fi
@@ -506,7 +711,7 @@ build_and_install_pahole() {
         return 1
     fi
     if ! pahole --version >/dev/null 2>&1; then
-        error "pahole found but fails to run (check LD_LIBRARY_PATH/rpath)"
+        error "pahole found but fails to run"
         return 1
     fi
 
@@ -520,15 +725,13 @@ apply_susfs_patches() {
     cp -R $SUSFS_PATCHES/fs/* ./fs
     cp -R $SUSFS_PATCHES/include/linux/* ./include/linux/
 
-    if [ "$SUSFS_PATCH" = "gki-android14-6.1" ]; then
-      cd $SUSFS_DIR
-      apply_patch_file "$KERNEL_PATCHES/susfs/susfs_fs_namespace_fix.patch" || true
-      cd $OLDPWD
-    fi
-
     if ! patch -p1 --fuzz=3 < "$SUSFS_PATCHES/50_add_susfs_in_${SUSFS_PATCH}.patch"; then
         if [ "$KERNEL_KMI" = "android13-5.15" ]; then
             fix_namespace_susfs_mount
+        else
+            error "SUSFS patch failed on $SUSFS_PATCH"
+            assert_no_rejects "SUSFS" || true
+            return 1
         fi
     fi
 
@@ -536,8 +739,144 @@ apply_susfs_patches() {
       fix_task_mmu_corruption
     fi
 
+    assert_no_rejects "SUSFS" || return 1
+
     SUSFS_VERSION=$(grep -E '^#define SUSFS_VERSION' ./include/linux/susfs.h | cut -d' ' -f3 | sed 's/"//g')
     echo "SUSFS_VERSION=$SUSFS_VERSION" >> $GITHUB_ENV
+}
+
+register_bakasu_susfs_types() {
+    local ksu_dir="KernelSU"
+    local sepolicy="$ksu_dir/kernel/selinux/sepolicy.c"
+    local patch="$PATCHES_DIR/0001-feat-susfs-register-injected-sepolicy-types.patch"
+    local start="$PWD"
+
+    if [ ! -f "$sepolicy" ]; then
+        error "BakaSU sepolicy.c not found at $sepolicy"
+        return 1
+    fi
+
+    if grep -q "susfs_add_sus_type" "$sepolicy"; then
+        success "BakaSU already registers injected sepolicy types with SuSFS, skipping"
+        return 0
+    fi
+
+    log "Wiring BakaSU sepolicy injection into SuSFS (sus_type + avd spoof)"
+    cd "$ksu_dir"
+    if ! apply_patch_file "$patch"; then
+        cd "$start"
+        error "Failed to register BakaSU injected sepolicy types with SuSFS"
+        return 1
+    fi
+    cd "$start"
+    success "BakaSU sepolicy types registered with SuSFS"
+}
+
+apply_prism_nomount() {
+    local nm_dir="$WORKDIR/nomount-suite"
+    local hl="$nm_dir/hookless"
+    local integ="$hl/patches/nomount_kernel_integration.patch"
+    local ioctl_patch
+
+    if kernel_version_ge "$KERNEL_VERSION" "5.10"; then
+        ioctl_patch="$hl/patches/nomount_fionread_do_vfs_ioctl.patch"
+    else
+        ioctl_patch="$hl/patches/nomount_fionread_file_ioctl.patch"
+    fi
+
+    log "Cloning Prism (Bouteillepleine/NoMount-Suite) hookless engine"
+    rm -rf "$nm_dir"
+    git clone -q --depth=1 -b main "https://github.com/Bouteillepleine/NoMount-Suite.git" "$nm_dir"
+
+    cp "$hl/src/nomount.c" "$KSRC/fs/nomount.c"
+    cp "$hl/src/nomount.h" "$KSRC/fs/nomount.h"
+
+    local integ_no_mmu="/tmp/nomount_integ_no_mmu.patch"
+    python3 - "$integ" "$integ_no_mmu" <<'PYEOF'
+import re
+import sys
+
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+parts = re.split(r'(?m)^(?=diff --git )', src)
+kept = [p for p in parts if p.startswith("diff --git ") and "a/fs/proc/task_mmu.c" not in p]
+if len(kept) != 3:
+    raise SystemExit(f"Expected 3 non-task_mmu hunks in nomount_kernel_integration.patch, got {len(kept)}")
+open(sys.argv[2], "w", encoding="utf-8").write("".join(kept))
+PYEOF
+
+    log "Applying Prism integration hunks (fs/Kconfig, fs/Makefile, fs/xattr.c) at --fuzz=0"
+    patch -p1 --fuzz=0 < "$integ_no_mmu"
+    rm -f "$integ_no_mmu"
+
+    log "Applying Prism hook in fs/proc/task_mmu.c::show_map_vma()"
+    python3 - <<'PYEOF'
+import re
+
+path = "fs/proc/task_mmu.c"
+src = open(path, "r", encoding="utf-8").read()
+m = re.search(r'(show_map_vma\(.*?\)\n\{)(.*?)(^\}\n)', src, re.M | re.S)
+if not m:
+    raise SystemExit("FATAL: show_map_vma() not found in fs/proc/task_mmu.c")
+
+body = m.group(2)
+if "vfs_map_meta_override(" not in body:
+    anchor = "\t\tdev = inode->i_sb->s_dev;\n\t\tino = inode->i_ino;\n"
+    after = "\t\tpgoff = ((loff_t)vma->vm_pgoff) << PAGE_SHIFT;"
+    target = anchor + after
+    if body.count(target) != 1:
+        raise SystemExit("FATAL: expected unique dev/ino/pgoff anchor in show_map_vma()")
+    insert = (
+        "#ifdef CONFIG_NOMOUNT\n"
+        "\t\t{ extern void vfs_map_meta_override(const struct inode *,\n"
+        "\t\t\t\t\t\t  dev_t *, unsigned long *);\n"
+        "\t\t  vfs_map_meta_override(inode, &dev, &ino); }\n"
+        "#endif\n"
+    )
+    new_body = body.replace(target, anchor + insert + after, 1)
+    src = src[:m.start(2)] + new_body + src[m.end(2):]
+    open(path, "w", encoding="utf-8").write(src)
+PYEOF
+
+    log "Applying Prism size/open hooks ($(basename "$ioctl_patch")) at --fuzz=0"
+    patch -p1 --fuzz=0 < "$ioctl_patch"
+
+    assert_no_rejects "Prism (NoMount-Suite)"
+
+    log "Verifying Prism hook placement inside target functions"
+    python3 - "${KSU_SUSFS:-false}" <<'PYEOF'
+import re
+import sys
+
+susfs_on = sys.argv[1].lower() == "true"
+
+def func_body(path, sig_re):
+    src = open(path, "r", encoding="utf-8").read()
+    m = re.search(sig_re + r'\n\{(.*?)^\}\n', src, re.M | re.S)
+    if not m:
+        raise SystemExit(f"FATAL: function matching {sig_re} not found in {path}")
+    return m.group(1)
+
+assert "config NOMOUNT" in open("fs/Kconfig").read(), "config NOMOUNT missing from fs/Kconfig"
+assert "obj-$(CONFIG_NOMOUNT) += nomount.o" in open("fs/Makefile").read(), "nomount.o missing from fs/Makefile"
+
+show_body = func_body("fs/proc/task_mmu.c", r'show_map_vma\([^)]*\)')
+assert "vfs_map_meta_override(" in show_body, "vfs_map_meta_override missing from show_map_vma()"
+if susfs_on:
+    assert "susfs_sus_kstat_spoof_show_map_vma(" in show_body, "susfs_sus_kstat_spoof_show_map_vma missing from show_map_vma()"
+
+xattr_body = func_body("fs/xattr.c", r'vfs_getxattr\(.*?\)')
+assert "nm_inode_hidden_from_caller(" in xattr_body, "nm_inode_hidden_from_caller missing from vfs_getxattr()"
+
+ioctl_src = open("fs/ioctl.c").read()
+assert "nm_fioqsize_bytes(" in ioctl_src and "nm_fionread_isize(" in ioctl_src, "ioctl hooks missing"
+assert "nm_lock_eof(" in open("fs/locks.c").read(), "nm_lock_eof missing from fs/locks.c"
+
+open_body = func_body("fs/namei.c", r'do_open\(.*?\)')
+assert "nm_open_gate(" in open_body, "nm_open_gate missing from do_open()"
+print("[+] All Prism & SUSFS hook assertions passed!")
+PYEOF
+
+    success "Prism (NoMount-Suite) hookless engine applied and verified"
 }
 
 clone_susfs() {

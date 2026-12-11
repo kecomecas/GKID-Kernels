@@ -7,10 +7,9 @@ function apply_config(){
   cat "$1" >> "$2"
 }
 
-if [ "$KSU" != "no" ]; then
-  # Base KSU Config & Dependencies
+if [ "$KSU" != "no" ] && [ "$KSU" != "vnlto" ]; then
   echo "⚙️ Added KSU configuration"
-  cat >> $DEFCONFIG <<EOF
+  cat >> "$DEFCONFIG" <<EOF
 CONFIG_KSU=y
 CONFIG_KPM=y
 EOF
@@ -18,6 +17,11 @@ fi
 
 echo "🧩 Adding Built-in Features"
 apply_config "$WORKDIR/configs/features.config" "$DEFCONFIG"
+
+if [ "$NM" = "true" ]; then
+  echo "🥷 NoMount (Prism) enabled in defconfig"
+  echo "CONFIG_NOMOUNT=y" >> "$DEFCONFIG"
+fi
 
 if [ "$KSU_SUSFS" = "true" ]; then
   echo "🔧 Mode: SuSFS Hook Enabled"
@@ -30,6 +34,20 @@ apply_config "$WORKDIR/configs/compat.config" "$DEFCONFIG"
 echo "⚙️ Adding Universal Performance Tuning"
 apply_config "$WORKDIR/configs/custom.config" "$DEFCONFIG"
 
+if [ "${HARDENING:-false}" = "true" ]; then
+  echo "🛡️ Adding KMI-safe security hardening"
+  apply_config "$WORKDIR/configs/hardening.config" "$DEFCONFIG"
+fi
+
+if grep -q "^config TCP_CONG_BBR3" net/ipv4/Kconfig; then
+  echo "🚀 BBRv3 (bbr3) enabled as default TCP congestion control"
+  cat >> "$DEFCONFIG" <<EOF
+CONFIG_TCP_CONG_BBR3=y
+CONFIG_DEFAULT_BBR=n
+CONFIG_DEFAULT_BBR3=y
+EOF
+fi
+
 if [ "$C_LTO" != "true" ]; then
   if [ "$KSU_COMPAT" = "true" ] || [ "$KSU" = "vnlto" ]; then
     LTO="noneLTO"
@@ -37,6 +55,14 @@ if [ "$C_LTO" != "true" ]; then
 fi
 
 case "$LTO" in
+  noneLTO)
+    echo "ℹ️ LTO disabled (NoLTO)"
+    cat >> "$DEFCONFIG" <<EOF
+CONFIG_LTO_NONE=y
+CONFIG_LTO_CLANG_THIN=n
+CONFIG_LTO_CLANG_FULL=n
+EOF
+    ;;
   thinLTO)
     echo "🔥 ThinLTO optimizations enabled"
     cat >> "$DEFCONFIG" <<EOF
@@ -52,7 +78,7 @@ CONFIG_LTO_CLANG_FULL=y
 EOF
     ;;
   *)
-    echo "ℹ️ LTO disabled or not specified"
+    echo "ℹ️ LTO not specified"
     ;;
 esac
 
@@ -73,7 +99,7 @@ fi
 
 if [ "$KSU_COMPAT" != "true" ]; then
   echo "🔧 Disable useless debugging configs for performance and resources"
-  cat >> $DEFCONFIG <<EOF
+  cat >> "$DEFCONFIG" <<EOF
 # Disable useless debugging configs for performance and resources
 CONFIG_RCU_TRACE=n
 EOF

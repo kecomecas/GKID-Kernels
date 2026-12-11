@@ -24,7 +24,7 @@ on:
 
       LTO:
         description: enable LTO optimization
-        default: "fullLTO"
+        default: "thinLTO"
         type: choice
         options:
           - "noneLTO"
@@ -33,30 +33,20 @@ on:
 
       KERNEL_VERSION:
         description: "GKI LTS kernel line to build"
-        default: "All"
+        default: "6.6"
         type: choice
         options:
-          - "All"
-          - "5.10"
-          - "5.15"
-          - "6.1"
           - "6.6"
           - "6.12"
+          - "6.1"
+          - "5.15"
+          - "5.10"
+          - "All"
 
-      BUILD_VANILLA:
-        description: "Build Vanilla (no KSU)"
-        type: boolean
-        default: true
-
-      BUILD_KSU:
-        description: "Build with KernelSU"
-        type: boolean
-        default: true
-
-      BUILD_KSU_SUSFS:
-        description: "Build with KernelSU and its forks + SUSFS"
-        type: boolean
-        default: true
+      VARIANTS:
+        description: "Variants to build (comma-separated, e.g. BSU+SUSFS or Compat+BSU+SUSFS)"
+        type: string
+        default: "BSU+SUSFS"
 
       CLEAN_LTO_CACHE:
         description: "Clean ThinLTO cache to fix .config bug"
@@ -66,17 +56,42 @@ on:
       DROIDSPACES:
         description: "Enable droidspaces-oss support"
         type: boolean
-        default: true
+        default: false
 
       NH:
         description: "Enable NetHunter support"
         type: boolean
-        default: true
+        default: false
 
       NM:
-        description: "Enable NoMount support"
+        description: "Enable Prism (NoMount-Suite) support"
+        type: boolean
+        default: true
+
+      AUTOFDO:
+        description: "Optimize with in-tree AutoFDO profile (disabled by default on 6.6 due to BakaSU #55)"
         type: boolean
         default: false
+
+      HARDENING:
+        description: "Apply KMI-safe security hardening (init_on_free, kstack rand, zero-call-used-regs)"
+        type: boolean
+        default: false
+
+      WAKELOCK_CAP:
+        description: "Apply 500ms global wakelock timeout patch"
+        type: boolean
+        default: false
+
+      STOCK_NAME:
+        description: "Report a stock GKI style kernel release instead of -GKID-rN-..."
+        type: boolean
+        default: false
+
+      STOCK_VERSION:
+        description: "Optional stock 'Linux version ...' line when STOCK_NAME is enabled"
+        type: string
+        default: ""
 
 env:
   MAN_DISABLE: true
@@ -100,7 +115,7 @@ jobs:
             gh release create ci-ccache-store \
               --repo "${{ github.repository }}" \
               --title "CI ccache store (internal - do not delete)" \
-              --notes "Persistent compiler cache used by the build workflow. Each build matrix entry keeps one asset here (ccache-<variant>.tar.zst). Safe to delete if you want to force a cold cache for everything; the workflow recreates this release and rebuilds the caches automatically, just slower for the next run per variant." \
+              --notes "Persistent compiler cache used by the build workflow." \
               --prerelease \
               --latest=false
           fi
@@ -120,9 +135,10 @@ jobs:
         id: set-matrix
         env:
           KERNEL_VERSION: ${{ github.event.inputs.KERNEL_VERSION }}
-          BUILD_VANILLA: ${{ github.event.inputs.BUILD_VANILLA }}
-          BUILD_KSU: ${{ github.event.inputs.BUILD_KSU }}
-          BUILD_KSU_SUSFS: ${{ github.event.inputs.BUILD_KSU_SUSFS }}
+          BUILD_VANILLA: "true"
+          BUILD_KSU: "true"
+          BUILD_KSU_SUSFS: "true"
+          VARIANTS: ${{ github.event.inputs.VARIANTS }}
         run: |
           python3 py/generate-matrix.py >> "$GITHUB_OUTPUT"
 
@@ -131,6 +147,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
 
     steps:
@@ -143,7 +160,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libdw-dev ccache gh bc bison flex libssl-dev libelf-dev dwarves cpio
-          pip install lxml
 
       - name: Restore ccache from release
         if: github.event.inputs.TEST == 'no' && github.event.inputs.TODO != 'defconfig'
@@ -157,7 +173,6 @@ jobs:
       - name: Run Build Script
         env:
           GH_TOKEN: ${{ github.token }}
-          KERNEL_REPO: https://github.com/ahmed-alnassif/GKI-Duchamp-6.1
           KERNEL_VERSION: ${{ matrix.kernel_version }}
           KSU: ${{ matrix.KSU }}
           KSU_COMPAT: ${{ matrix.KSU_COMPAT }}
@@ -171,6 +186,11 @@ jobs:
           DROIDSPACES: ${{ inputs.DROIDSPACES }}
           NH: ${{ inputs.NH }}
           NM: ${{ inputs.NM }}
+          AUTOFDO: ${{ inputs.AUTOFDO }}
+          HARDENING: ${{ inputs.HARDENING }}
+          WAKELOCK_CAP: ${{ inputs.WAKELOCK_CAP }}
+          STOCK_NAME: ${{ inputs.STOCK_NAME }}
+          STOCK_VERSION: ${{ inputs.STOCK_VERSION }}
           BUILD_NAME: ${{ matrix.name }}
           RUN_NUM: -r${{ github.run_number }}
         run: |
@@ -200,12 +220,9 @@ jobs:
           if [ -n "$(ls -A "$WKSU/lkm" 2>/dev/null)" ]; then
             sed -i "s/version=.*/version=${{ env.RELEASE }}-${{ matrix.kernel_version }}-${{ env.VARIANT }}/" "$WKSU/module.prop"
             cp ksrc/drivers/net/wireless/realtek/rtw88/firmware/* "$WKSU/system/etc/firmware/rtw88" 2>/dev/null || echo "[-] rtw88 firmware not found, skipping"
-            echo "Modules found:"
-            ls -la "$WKSU/lkm/"
             mkdir -p artifacts
             cd "$WKSU"
             zip -9 -r "$RPWD/artifacts/$NAME-${{ matrix.kernel_version }}-${{ env.VARIANT }}-${{ env.RELEASE }}.zip" .
-            echo "$NAME-${{ matrix.kernel_version }}-${{ env.VARIANT }}-${{ env.RELEASE }}.zip created"
           else
             echo "No .ko files found (drivers may be built-in for this kernel version)"
           fi
@@ -237,6 +254,9 @@ jobs:
           BASE_NAME=${{ env.BASE_NAME }}
           KSU=${{ matrix.KSU }}
           KSU_SUSFS=${{ matrix.KSU_SUSFS }}
+          KSU_COMPAT=${{ matrix.KSU_COMPAT }}
+          No_DS=${{ matrix.No_DS }}
+          VARIANT=${{ env.VARIANT }}
           KERNEL_VERSION=${{ env.KERNEL_VERSION }}
           ANDROID_RELEASE=${{ env.ANDROID_RELEASE }}
           KERNEL_SOURCE_REPO=${{ env.KERNEL_SOURCE_REPO }}
@@ -247,9 +267,9 @@ jobs:
           echo "Saved environment for ${{ matrix.name }}"
 
           if find . -name "*.rej" -type f | grep -q .; then
-          mkdir -p rejected-patches-${{ matrix.name }}
-          find . -name "*.rej" -type f -exec sh -c 'cp "$1" "rejected-patches-${{ matrix.name }}/$(echo "$1" | sed "s|^\./||; s|/|_|g")"' _ {} \;
-          echo "Found $(find rejected-patches-${{ matrix.name }} -type f | wc -l) rejected patch files"
+            mkdir -p rejected-patches-${{ matrix.name }}
+            find . -name "*.rej" -type f -exec sh -c 'cp "$1" "rejected-patches-${{ matrix.name }}/$(echo "$1" | sed "s|^\./||; s|/|_|g")"' _ {} \;
+            echo "Found $(find rejected-patches-${{ matrix.name }} -type f | wc -l) rejected patch files"
           else
             echo "No rejected patches found for ${{ matrix.name }}"
           fi
@@ -263,23 +283,6 @@ jobs:
             build-env-${{ matrix.name }}.txt
             rejected-patches-${{ matrix.name }}/
           retention-days: 1
-
-      - name: Send rejected patches to Telegram
-        if: always()
-        run: |
-          if [ -d "rejected-patches-${{ matrix.name }}" ] && [ "$(find rejected-patches-${{ matrix.name }} -type f | wc -l)" -gt 0 ]; then
-            for file in rejected-patches-${{ matrix.name }}/*; do
-              if [ -f "$file" ]; then
-                curl -s -X POST "https://api.telegram.org/bot${{ secrets.rej_BOT_TOKEN }}/sendDocument" \
-                  -F chat_id="${{ secrets.rej_CHAT_ID }}" \
-                  -F document=@"$file" \
-                  -F caption="Rejected patch: $(basename "$file") - ${{ matrix.name }}"
-                sleep 1
-              fi
-            done
-          else
-            echo "No rejected patches to send"
-          fi
 
       - name: Upload build artifacts
         if: always()
@@ -306,8 +309,9 @@ jobs:
           name: all-builds-${{ github.run_number }}
           retention-days: 7
           path: |
-            downloaded-artifacts/artifacts/*.txt
-            downloaded-artifacts/artifacts/*.zip
+            downloaded-artifacts/*.txt
+            downloaded-artifacts/*.zip
+            downloaded-artifacts/*.log
 
   release:
     needs: build
@@ -328,16 +332,26 @@ jobs:
       - name: Generate Checksums
         run: |
           cd release-artifacts
-          sha256sum *.zip > checksums.txt
-          md5sum *.zip > checksums-md5.txt
+          shopt -s nullglob
+          zips=(*.zip)
+          if [ ${#zips[@]} -gt 0 ]; then
+            sha256sum "${zips[@]}" > checksums.txt
+            md5sum "${zips[@]}" > checksums-md5.txt
+          else
+            : > checksums.txt
+            : > checksums-md5.txt
+          fi
 
       - name: Load environment from builds and prepare release body
         env:
           TEST_INPUT: ${{ inputs.TEST }}
-          DROIDSPACES_INPUT: ${{ inputs.DroidSpaces }}
+          DROIDSPACES_INPUT: ${{ inputs.DROIDSPACES }}
           NH_INPUT: ${{ inputs.NH }}
           NM_INPUT: ${{ inputs.NM }}
           LTO_INPUT: ${{ inputs.LTO }}
+          AUTOFDO_INPUT: ${{ inputs.AUTOFDO }}
+          HARDENING_INPUT: ${{ inputs.HARDENING }}
+          STOCK_NAME_INPUT: ${{ inputs.STOCK_NAME }}
         run: python3 .github/scripts/prepare_release.py
 
       - name: Upload All Builds to release repo
@@ -345,139 +359,10 @@ jobs:
         with:
           name: ${{ env.RELEASE_NAME }}
           tag_name: ${{ env.RELEASE }}
+          target_commitish: ${{ github.sha }}
           prerelease: true
           files: |
             release-artifacts/*.zip
             release-artifacts/checksums.txt
             release-artifacts/checksums-md5.txt
           body_path: release_body.md
-
-      - name: Upload to Telegram
-        env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          CHAT_ID: ${{ secrets.CHAT_ID }}
-          TOPIC_ID: ${{ secrets.TOPIC_ID }}
-          COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          REPOSITORY: ${{ github.repository }}
-          RUN_NUMBER: ${{ github.run_number }}
-          RELEASE_NAME: ${{ env.RELEASE_NAME }}
-          RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ env.RELEASE }}
-          MULTI_KERNEL: ${{ env.MULTI_KERNEL }}
-          KERNEL_VERSIONS: ${{ env.KERNEL_VERSIONS }}
-          KERNEL_VERSION: ${{ env.KERNEL_VERSION }}
-          ANDROID_RELEASE: ${{ env.ANDROID_RELEASE }}
-        run: |
-          set -euo pipefail
-
-          [[ -n "$BOT_TOKEN" ]] || { echo "::error::BOT_TOKEN is not set"; exit 1; }
-          [[ -n "$CHAT_ID" ]] || { echo "::error::CHAT_ID is not set"; exit 1; }
-          [[ -n "$TOPIC_ID" ]] || { echo "::error::TOPIC_ID is not set"; exit 1; }
-
-          # MULTI_KERNEL/KERNEL_VERSIONS/KERNEL_VERSION/ANDROID_RELEASE come
-          # from prepare_release.py's export_github_env(). ANDROID_RELEASE
-          # is only set when a single line was built.
-          RELEASE_NAME=$(python3 .github/scripts/markdown_to_telegram.py --escape "$RELEASE_NAME")
-
-          read_or_default() {
-          if [[ -f "$1" ]]; then
-              python3 .github/scripts/markdown_to_telegram.py "$1"
-            else
-              echo "Not available"
-            fi
-          }
-
-          if [[ "$MULTI_KERNEL" == "true" ]]; then
-            # Several GKI lines were built in this run; a full per-line
-            # changelog dump doesn't fit a Telegram message, so point to
-            # the GitHub release notes instead.
-            LINES_ESCAPED=$(printf '%s' "$KERNEL_VERSIONS" | sed -e 's/\./\\./g' -e 's/,/, /g')
-
-            CAPTION=$(cat <<EOF
-          **$RELEASE_NAME**
-
-          **GKI lines built:** $LINES_ESCAPED
-
-          Full per\-line changelogs and downloads are on the release page\.
-
-          [**Download**]($RELEASE_URL)
-
-          [**Support the project**](https://github.com/ahmed-alnassif#-support-my-work)
-
-          [Commit]($COMMIT_URL) • [CI \#$RUN_NUMBER]($RUN_URL)
-          EOF
-            )
-          else
-            KERNEL_VERSION="${KERNEL_VERSION:-6.1}"
-            ANDROID_RELEASE="${ANDROID_RELEASE:-14}"
-
-            # MarkdownV2-escape the "AndroidNN-K.V-LTS" label and bare kernel
-            # version for use inside the heredocs below.
-            KERNEL_LABEL_ESCAPED=$(printf '%s' "Android${ANDROID_RELEASE}-${KERNEL_VERSION}-LTS" | sed -e 's/\./\\./g' -e 's/-/\\-/g')
-            KERNEL_VERSION_ESCAPED=$(printf '%s' "$KERNEL_VERSION" | sed 's/\./\\./g')
-
-            CHANGELOG_BODY=$(cat <<INNER
-          What's new:
-          **${KERNEL_LABEL_ESCAPED}:**
-          $(read_or_default "release-artifacts/android_kernel-${KERNEL_VERSION}_changelog.txt")
-
-          \-\-\-
-          **SuSFS:**
-          $(read_or_default "release-artifacts/susfs_changelog-${KERNEL_VERSION}.txt")
-
-          \-\-\-
-          **NoMount:**
-          $(read_or_default "release-artifacts/nomount_changelog.txt")
-
-          \-\-\-
-          **KernelSU:**
-          $(read_or_default "release-artifacts/ksu_changelog.txt")
-
-          \-\-\-
-          **BakaSU:**
-          $(read_or_default "release-artifacts/BakaSU_changelog.txt")
-          INNER
-            )
-
-            CHANGELOG_QUOTED=$(printf '%s\n' "$CHANGELOG_BODY" | sed 's/^[[:space:]]*//' | awk '
-              NR==1 { print "**>" $0; next }
-              { lines[NR] = $0 }
-              END {
-                for (i = 2; i <= NR; i++) {
-                  if (i == NR) print ">" lines[i] "||"
-                  else print ">" lines[i]
-                }
-              }
-            ')
-
-            CAPTION=$(cat <<EOF
-          **$RELEASE_NAME**
-
-          **Supported devices:**
-          All devices that shipped with **Linux ${KERNEL_VERSION_ESCAPED}\.x** and **Android ${ANDROID_RELEASE}** \(stock or AOSP\)
-
-          $CHANGELOG_QUOTED
-
-          [**Download**]($RELEASE_URL)
-
-          [**Support the project**](https://github.com/ahmed-alnassif/GKID-Kernels#-support-this-project)
-
-          [Commit]($COMMIT_URL) • [CI \#$RUN_NUMBER]($RUN_URL)
-          EOF
-            )
-          fi
-
-          CAPTION=$(printf '%s\n' "$CAPTION" | sed 's/^[[:space:]]*//')
-
-          curl --fail-with-body -sS \
-            -F "chat_id=$CHAT_ID" \
-            -F "message_thread_id=$TOPIC_ID" \
-            -F "photo=@docs/banner.png" \
-            "https://api.telegram.org/bot$BOT_TOKEN/sendPhoto"
-
-          curl --fail-with-body -sS \
-            -F "chat_id=$CHAT_ID" \
-            -F "message_thread_id=$TOPIC_ID" \
-            -F "text=$CAPTION" \
-            -F "parse_mode=MarkdownV2" \
-            "https://api.telegram.org/bot$BOT_TOKEN/sendMessage"
