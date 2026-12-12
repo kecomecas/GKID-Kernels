@@ -790,6 +790,13 @@ apply_prism_nomount() {
 
     cp "$hl/src/nomount.c" "$KSRC/fs/nomount.c"
     cp "$hl/src/nomount.h" "$KSRC/fs/nomount.h"
+    # Netlink proto 29 collides with Motorola Goodix FOD (gf_fod_tee.c GF_NETLINK_ROUTE=29);
+    # move Prism to unused proto 28 (requires matching nm built with NOMOUNT_NL_PROTO=28).
+    sed -i -E 's/^[[:space:]]*#define[[:space:]]+NOMOUNT_NL_PROTO[[:space:]]+29([[:space:]]|$)/#define NOMOUNT_NL_PROTO 28\1/' "$KSRC/fs/nomount.h"
+    grep -qE '^[[:space:]]*#define[[:space:]]+NOMOUNT_NL_PROTO[[:space:]]+28([[:space:]]|$)' "$KSRC/fs/nomount.h" || {
+        error "Failed to set NOMOUNT_NL_PROTO 28 in fs/nomount.h"
+        return 1
+    }
 
     local integ_no_mmu="/tmp/nomount_integ_no_mmu.patch"
     python3 - "$integ" "$integ_no_mmu" <<'PYEOF'
@@ -858,6 +865,7 @@ def func_body(path, fname):
 
 assert "config NOMOUNT" in open("fs/Kconfig").read(), "config NOMOUNT missing from fs/Kconfig"
 assert "obj-$(CONFIG_NOMOUNT) += nomount.o" in open("fs/Makefile").read(), "nomount.o missing from fs/Makefile"
+assert "NOMOUNT_NL_PROTO 28" in open("fs/nomount.h").read(), "NOMOUNT_NL_PROTO 28 missing from fs/nomount.h"
 
 show_body = func_body("fs/proc/task_mmu.c", "show_map_vma")
 assert "vfs_map_meta_override(" in show_body, "vfs_map_meta_override missing from show_map_vma()"
