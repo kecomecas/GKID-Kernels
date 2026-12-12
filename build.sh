@@ -311,7 +311,7 @@ fi
 export KCFLAGS="-w"
 
 LINK_CACHE_PATH="/dev/shm/thinlto-cache"
-LINKER_SHIM="/tmp/clang-lto-linker"
+LINKER_SHIM="$WORKDIR/clang-lto-linker"
 MAKE_ARGS=(
   LLVM=1
   LLVM_IAS=1
@@ -350,7 +350,7 @@ JOBCOUNT=\$(( \$(nproc --all) / 2 ))
 exec ld.lld "\$@" --thinlto-cache-dir="$LINK_CACHE_PATH" --thinlto-jobs=\$JOBCOUNT
 SHIM
     chmod +x "$LINKER_SHIM"
-    MAKE_ARGS+=(LD="$LINKER_SHIM" HOSTLD="$LINKER_SHIM")
+    MAKE_ARGS+=(LD="$LINKER_SHIM")
 fi
 
 KERNEL_IMAGE="$OUTDIR/arch/arm64/boot/Image"
@@ -431,7 +431,6 @@ for dir in \
     /var/lib/postgresql \
     /var/lib/snapd \
     /var/cache/* \
-    /tmp/* \
     /home/runner/.cargo \
     /home/runner/.rustup \
     /home/runner/.npm \
